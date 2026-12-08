@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BENCHMARK_CONFIG,
+  ENGINE_CONSTANTS,
   createInitialSimulationState,
   DEFAULT_POLICY_RULES,
 } from '../config/constants';
@@ -13,6 +15,7 @@ import {
   ExpiryAction,
   ProcurementUrgency,
   RiskSeverity,
+  SimulationState,
   TransferStatus,
 } from '../engine/types';
 import {
@@ -26,11 +29,12 @@ import {
   validateBoundedNumber,
   validateConsumptionInput,
   validatePolicyRules,
+  validateSafeIdentifier,
   validateTransferQuantity,
 } from '../security/validators';
 
-describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
-  it('1. Predicts stockout accurately (Facility A runs out of Medicine X in ~4 days)', () => {
+describe('MedPulse Grid — Comprehensive Supply Intelligence & Security Suite', () => {
+  it('1. Predicts stockout accurately across baseline and zero-consumption boundary cases', () => {
     const state = createInitialSimulationState();
     const snapshot = computeSupplyIntelligence(state);
 
@@ -47,22 +51,33 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     expect(facAMedX?.forecastCurve[4]).toBe(0);
 
     // Verify exact seeded totals for Medicine Y and Medicine Z across A, B, C
-    const medYA = snapshot.forecasts.find((f) => f.key === pairKey('FAC-A', 'MED-Y'));
-    const medYB = snapshot.forecasts.find((f) => f.key === pairKey('FAC-B', 'MED-Y'));
-    const medYC = snapshot.forecasts.find((f) => f.key === pairKey('FAC-C', 'MED-Y'));
-    expect(medYA?.totalStock).toBe(80);
-    expect(medYB?.totalStock).toBe(10);
-    expect(medYC?.totalStock).toBe(15);
+    expect(snapshot.forecasts.find((f) => f.key === pairKey('FAC-A', 'MED-Y'))?.totalStock).toBe(80);
+    expect(snapshot.forecasts.find((f) => f.key === pairKey('FAC-B', 'MED-Y'))?.totalStock).toBe(10);
+    expect(snapshot.forecasts.find((f) => f.key === pairKey('FAC-C', 'MED-Y'))?.totalStock).toBe(15);
 
-    const medZA = snapshot.forecasts.find((f) => f.key === pairKey('FAC-A', 'MED-Z'));
-    const medZB = snapshot.forecasts.find((f) => f.key === pairKey('FAC-B', 'MED-Z'));
-    const medZC = snapshot.forecasts.find((f) => f.key === pairKey('FAC-C', 'MED-Z'));
-    expect(medZA?.totalStock).toBe(20);
-    expect(medZB?.totalStock).toBe(15);
-    expect(medZC?.totalStock).toBe(120);
+    expect(snapshot.forecasts.find((f) => f.key === pairKey('FAC-A', 'MED-Z'))?.totalStock).toBe(20);
+    expect(snapshot.forecasts.find((f) => f.key === pairKey('FAC-B', 'MED-Z'))?.totalStock).toBe(15);
+    expect(snapshot.forecasts.find((f) => f.key === pairKey('FAC-C', 'MED-Z'))?.totalStock).toBe(120);
+
+    // Zero daily consumption edge case should cap cover cleanly at INFINITE_COVER_CAP_DAYS
+    const zeroDemandState: SimulationState = {
+      ...state,
+      consumptionProfiles: state.consumptionProfiles.map((p) =>
+        p.facilityId === 'FAC-A' && p.medicineId === 'MED-X'
+          ? { ...p, dailyRate: 0 }
+          : p
+      ),
+    };
+    const zeroDemandSnap = computeSupplyIntelligence(zeroDemandState);
+    const zeroForecast = zeroDemandSnap.forecasts.find(
+      (f) => f.key === pairKey('FAC-A', 'MED-X')
+    );
+    expect(zeroForecast?.daysOfCover).toBe(ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS);
+    expect(zeroForecast?.projectedStockoutDateIso).toBeNull();
+    expect(zeroForecast?.severity).toBe(RiskSeverity.NOMINAL);
   });
 
-  it('2. Detects near-expiry risk, generates FEFO redistribution proposals, and executes transfers idempotently', () => {
+  it('2. Detects near-expiry risk, enforces FEFO & cold-chain constraints, and executes transfers idempotently', () => {
     const state = createInitialSimulationState();
     const snapshot = computeSupplyIntelligence(state);
 
@@ -72,6 +87,17 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     expect(nearExpiryMedX).toBeDefined();
     expect(nearExpiryMedX?.atRiskUnits).toBeGreaterThan(0);
     expect(nearExpiryMedX?.recommendedAction).toBe(ExpiryAction.REDISTRIBUTE_FEFO);
+
+    // Expired batch (expiryDays compressed to 0) triggers QUARANTINE_WRITEOFF
+    const expiredState: SimulationState = {
+      ...state,
+      expiryCompressionDays: 30,
+    };
+    const expiredSnap = computeSupplyIntelligence(expiredState);
+    const quarantined = expiredSnap.expiryAssessments.find(
+      (item) => item.batchId === 'batch-medx-b-201'
+    );
+    expect(quarantined?.recommendedAction).toBe(ExpiryAction.QUARANTINE_WRITEOFF);
 
     const proposal = snapshot.proposals.find(
       (item) =>
@@ -89,6 +115,16 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     if (!proposal) {
       throw new Error('Expected FEFO redistribution proposal to exist.');
     }
+
+    // Cold-chain policy must block cold-chain medicines over unqualified routes
+    const nonColdChainState: SimulationState = {
+      ...state,
+      routes: state.routes.map((r) => ({ ...r, coldChainQualified: false })),
+    };
+    const blockedColdChainSnap = computeSupplyIntelligence(nonColdChainState);
+    expect(blockedColdChainSnap.proposals.some((p) => p.medicineId === 'MED-X')).toBe(false);
+    // Non-cold-chain Medicine Y should still be allowed
+    expect(blockedColdChainSnap.proposals.some((p) => p.medicineId === 'MED-Y')).toBe(true);
 
     // Approve idempotently
     const approvedOnce = approveTransferProposal(state, proposal);
@@ -119,7 +155,7 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     expect(facBSafeStock).toBeGreaterThanOrEqual(28);
   });
 
-  it('3. Scales procurement reorder points and recommended quantities across lead times and demand rates', () => {
+  it('3. Computes procurement reorder plans accurately across lead times, demand spikes, and inbound transfers', () => {
     const baseState = createInitialSimulationState();
     const baseSnap = computeSupplyIntelligence(baseState);
     const baseFacAMedX = baseSnap.procurementPlans.find(
@@ -130,7 +166,27 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     expect(baseFacAMedX?.urgency).toBe(ProcurementUrgency.IMMEDIATE);
     expect(baseFacAMedX?.recommendedOrderQty).toBeGreaterThan(0);
 
-    const stressedState = {
+    // Approving inbound proposal credits netAvailable and reduces recommended order qty
+    const medXProposal = baseSnap.proposals.find(
+      (p) =>
+        p.fromFacilityId === 'FAC-B' &&
+        p.toFacilityId === 'FAC-A' &&
+        p.medicineId === 'MED-X'
+    );
+    expect(medXProposal).toBeDefined();
+    if (medXProposal) {
+      const withInboundApproved = approveTransferProposal(baseState, medXProposal);
+      const inboundSnap = computeSupplyIntelligence(withInboundApproved);
+      const planWithInbound = inboundSnap.procurementPlans.find(
+        (p) => p.key === pairKey('FAC-A', 'MED-X')
+      );
+      expect(planWithInbound?.inboundApprovedUnits).toBe(medXProposal.quantity);
+      expect(planWithInbound!.recommendedOrderQty).toBeLessThan(
+        baseFacAMedX!.recommendedOrderQty
+      );
+    }
+
+    const stressedState: SimulationState = {
       ...baseState,
       demandMultiplier: 2.0,
       leadTimeOffsetDays: 5,
@@ -152,19 +208,36 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     );
   });
 
-  it('4. Rejects invalid/malicious inputs, blocks prototype pollution, and scales smoothly on large datasets', () => {
+  it('4. Generates structured explainable AI Decision Intelligence briefings', () => {
+    const state = createInitialSimulationState();
+    const snapshot = computeSupplyIntelligence(state);
+
+    expect(snapshot.decisionInsights.length).toBeGreaterThan(0);
+    const medXInsight = snapshot.decisionInsights.find((i) =>
+      i.id.includes('FAC-A::MED-X')
+    );
+    expect(medXInsight).toBeDefined();
+    expect(medXInsight?.severity).toBe(RiskSeverity.CRITICAL);
+    expect(medXInsight?.why).toContain('Facility A');
+    expect(medXInsight?.affected).toContain('MX-B201');
+    expect(medXInsight?.tradeoffs).toContain('safety cover');
+    expect(medXInsight?.steps.length).toBeGreaterThanOrEqual(2);
+    expect(medXInsight?.linkedProposalId).toBeDefined();
+  });
+
+  it('5. Rejects invalid/malicious inputs, blocks prototype pollution, and scales smoothly on large datasets', () => {
     const facilityIds = new Set(['FAC-A', 'FAC-B', 'FAC-C']);
     const medicineIds = new Set(['MED-X', 'MED-Y', 'MED-Z']);
 
-    expect(
-      validateBoundedNumber(-5, 'Quantity', 0, 1000).ok
-    ).toBe(false);
-    expect(
-      validateBoundedNumber(Number.NaN, 'Quantity', 0, 1000).ok
-    ).toBe(false);
-    expect(
-      validateBoundedNumber(Number.POSITIVE_INFINITY, 'Quantity', 0, 1000).ok
-    ).toBe(false);
+    expect(validateBoundedNumber(-5, 'Quantity', 0, 1000).ok).toBe(false);
+    expect(validateBoundedNumber(Number.NaN, 'Quantity', 0, 1000).ok).toBe(false);
+    expect(validateBoundedNumber(Number.POSITIVE_INFINITY, 'Quantity', 0, 1000).ok).toBe(false);
+    expect(validateBoundedNumber('   ', 'Quantity', 0, 1000).ok).toBe(false);
+    expect(validateBoundedNumber(12.5, 'Quantity', 0, 1000, true).ok).toBe(false);
+    expect(validateBoundedNumber({}, 'Quantity', 0, 1000).ok).toBe(false);
+
+    expect(validateSafeIdentifier('__proto__', 'ID').ok).toBe(false);
+    expect(validateSafeIdentifier('constructor', 'ID').ok).toBe(false);
 
     const badBatch = validateBatchInput(
       {
@@ -191,13 +264,16 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     );
     expect(badConsumption.ok).toBe(false);
 
+    const nestedPolluted = JSON.parse(
+      '{"meta":{"constructor":{"prototype":{"pwned":true}}},"facilityId":"FAC-A"}'
+    ) as unknown;
+    expect(hasPrototypePollutionKey(nestedPolluted)).toBe(true);
+
     const pollutedPayload = JSON.parse(
       '{"__proto__":{"isAdmin":true},"facilityId":"FAC-A"}'
     ) as unknown;
     expect(hasPrototypePollutionKey(pollutedPayload)).toBe(true);
-    expect(
-      validateBatchInput(pollutedPayload, facilityIds, medicineIds).ok
-    ).toBe(false);
+    expect(validateBatchInput(pollutedPayload, facilityIds, medicineIds).ok).toBe(false);
 
     const sanitized = sanitizeSearchQuery('<img src=x onerror=alert(1)>Facility A');
     expect(sanitized.ok).toBe(true);
@@ -207,6 +283,7 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     }
 
     expect(validateTransferQuantity(50, 12).ok).toBe(false);
+    expect(validateTransferQuantity(0, 12).ok).toBe(false);
     expect(
       validatePolicyRules({
         ...DEFAULT_POLICY_RULES,
@@ -216,16 +293,22 @@ describe('MedPulse Grid — Supply Intelligence & Security Suite', () => {
     ).toBe(false);
 
     // Performance benchmark: 50 facilities x 10 medicines = 500 pairs, 1,000 batches
-    const largeState = buildSyntheticStressState(50, 10);
+    const largeState = buildSyntheticStressState(
+      BENCHMARK_CONFIG.UNIT_TEST_FACILITY_COUNT,
+      BENCHMARK_CONFIG.UNIT_TEST_MEDICINE_COUNT
+    );
     const startMs = performance.now();
     const largeSnap = computeSupplyIntelligence(largeState);
     const elapsedMs = performance.now() - startMs;
 
-    expect(largeSnap.forecasts.length).toBe(500);
-    expect(elapsedMs).toBeLessThan(250);
+    expect(largeSnap.forecasts.length).toBe(
+      BENCHMARK_CONFIG.UNIT_TEST_FACILITY_COUNT *
+        BENCHMARK_CONFIG.UNIT_TEST_MEDICINE_COUNT
+    );
+    expect(elapsedMs).toBeLessThan(BENCHMARK_CONFIG.MAX_ACCEPTABLE_RUNTIME_MS);
 
-    // Ensure browser-shared verification suite passes all 4 checks
     const verificationResults = runVerificationSuite();
+    expect(verificationResults.length).toBe(5);
     expect(verificationResults.every((r) => r.passed)).toBe(true);
   });
 });

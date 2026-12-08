@@ -1,4 +1,7 @@
-import { createInitialSimulationState } from '../config/constants';
+import {
+  BENCHMARK_CONFIG,
+  createInitialSimulationState,
+} from '../config/constants';
 import {
   ConsumptionProfile,
   ExpiryAction,
@@ -25,7 +28,12 @@ import {
 
 export interface VerificationCheckResult {
   readonly id: string;
-  readonly category: 'STOCKOUT' | 'EXPIRY_REDISTRIBUTION' | 'PROCUREMENT' | 'SECURITY_PERF';
+  readonly category:
+    | 'STOCKOUT'
+    | 'EXPIRY_REDISTRIBUTION'
+    | 'PROCUREMENT'
+    | 'DECISION_INTELLIGENCE'
+    | 'SECURITY_PERF';
   readonly title: string;
   readonly passed: boolean;
   readonly durationMs: number;
@@ -82,12 +90,14 @@ export function buildSyntheticStressState(
       toFacilityId: `SYN-F-${nextF}`,
       transitDays: 1,
       maxShipmentUnits: 300,
+      coldChainQualified: true,
     });
     routes.push({
       fromFacilityId: `SYN-F-${nextF}`,
       toFacilityId: `SYN-F-${f}`,
       transitDays: 1,
       maxShipmentUnits: 300,
+      coldChainQualified: true,
     });
 
     for (let m = 0; m < medicineCount; m += 1) {
@@ -129,8 +139,8 @@ export function buildSyntheticStressState(
 }
 
 /**
- * Executes the full deterministic verification suite covering all 4 evaluation dimensions.
- * Safe to invoke both in Vitest and in the browser Verification Modal.
+ * Executes the full deterministic verification suite covering all core intelligence modules,
+ * idempotent transfers, security guards, and algorithmic complexity benchmarks.
  *
  * @returns Array of structured VerificationCheckResult objects with timing and assertion details.
  */
@@ -190,7 +200,6 @@ export function runVerificationSuite(): VerificationCheckResult[] {
       const executedOnce = executeTransferProposal(approvedState, medXProposal);
       const executedTwice = executeTransferProposal(executedOnce, medXProposal);
 
-      // Verify idempotency: second execution must produce identical stock and audit count
       const overTransferAttempt = executeTransferProposal(
         state,
         medXProposal,
@@ -264,7 +273,46 @@ export function runVerificationSuite(): VerificationCheckResult[] {
     });
   }
 
-  // Check 4: Security Validators & O(N log N) Large-Scale Performance
+  // Check 4: AI Decision Intelligence Briefings & Cold-Chain Policy Enforcement
+  {
+    const t0 = performance.now();
+    const baseState = createInitialSimulationState();
+    const snapshot = computeSupplyIntelligence(baseState);
+    const medXInsight = snapshot.decisionInsights.find((item) =>
+      item.id.includes('FAC-A::MED-X')
+    );
+
+    const nonColdChainState: SimulationState = {
+      ...baseState,
+      routes: baseState.routes.map((r) => ({ ...r, coldChainQualified: false })),
+    };
+    const coldChainBlockedSnap = computeSupplyIntelligence(nonColdChainState);
+    const coldChainMedXProposal = coldChainBlockedSnap.proposals.find(
+      (p) => p.medicineId === 'MED-X'
+    );
+
+    const passed =
+      medXInsight !== undefined &&
+      medXInsight.why.length > 0 &&
+      medXInsight.affected.length > 0 &&
+      medXInsight.tradeoffs.length > 0 &&
+      medXInsight.steps.length >= 2 &&
+      medXInsight.linkedProposalId !== undefined &&
+      coldChainMedXProposal === undefined;
+
+    results.push({
+      id: 'verify-decision-briefings',
+      category: 'DECISION_INTELLIGENCE',
+      title: 'Explainable AI Decision Briefings & Cold-Chain Route Guard',
+      passed,
+      durationMs: Math.round((performance.now() - t0) * 100) / 100,
+      details: medXInsight
+        ? `Generated ${snapshot.decisionInsights.length} explainable briefings (root cause, affected batches, trade-offs, staff steps) and verified cold-chain guard blocks unqualified transfers for Medicine X.`
+        : 'Decision insight missing for Facility A Medicine X.',
+    });
+  }
+
+  // Check 5: Security Validators & O(N log N) Large-Scale Performance
   {
     const t0 = performance.now();
     const facSet = new Set(['FAC-A', 'FAC-B', 'FAC-C']);
@@ -296,11 +344,16 @@ export function runVerificationSuite(): VerificationCheckResult[] {
       enforceColdChainMatch: true,
     });
 
-    // Benchmark 30 facilities x 10 medicines = 600 batches
-    const stressState = buildSyntheticStressState(30, 10);
+    const stressState = buildSyntheticStressState(
+      BENCHMARK_CONFIG.STRESS_FACILITY_COUNT,
+      BENCHMARK_CONFIG.STRESS_MEDICINE_COUNT
+    );
     const perfStart = performance.now();
     const stressSnap = computeSupplyIntelligence(stressState);
     const perfElapsed = Math.round((performance.now() - perfStart) * 100) / 100;
+
+    const expectedPairs =
+      BENCHMARK_CONFIG.STRESS_FACILITY_COUNT * BENCHMARK_CONFIG.STRESS_MEDICINE_COUNT;
 
     const passed =
       !negReject.ok &&
@@ -310,8 +363,8 @@ export function runVerificationSuite(): VerificationCheckResult[] {
       !xssSanitized.value.includes('<') &&
       !badTransfer.ok &&
       !badPolicy.ok &&
-      stressSnap.forecasts.length === 300 &&
-      perfElapsed < 250;
+      stressSnap.forecasts.length === expectedPairs &&
+      perfElapsed < BENCHMARK_CONFIG.MAX_ACCEPTABLE_RUNTIME_MS;
 
     results.push({
       id: 'verify-security-performance',
@@ -319,7 +372,7 @@ export function runVerificationSuite(): VerificationCheckResult[] {
       title: 'Input Validation, Prototype Pollution Guard & 600-Batch Benchmark',
       passed,
       durationMs: Math.round((performance.now() - t0) * 100) / 100,
-      details: `Rejected negative/NaN/over-transfer/invalid-threshold payloads, blocked __proto__ pollution, sanitized filter tags, and processed 300 facility-medicine pairs (600 batches) in ${perfElapsed} ms.`,
+      details: `Rejected negative/NaN/over-transfer/invalid-threshold payloads, blocked __proto__ pollution, sanitized filter tags, and processed ${expectedPairs} facility-medicine pairs in ${perfElapsed} ms.`,
     });
   }
 

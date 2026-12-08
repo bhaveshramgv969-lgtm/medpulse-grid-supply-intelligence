@@ -38,11 +38,15 @@ const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F]/g;
  * (`__proto__`, `constructor`, `prototype`), including non-enumerable own keys.
  *
  * @param payload - Untrusted object or primitive value.
- * @param depth - Current recursion depth guard.
+ * @param depth - Current recursion depth guard bounded by INPUT_BOUNDS.MAX_OBJECT_DEPTH.
  * @returns True if any prototype-polluting key is detected.
  */
 export function hasPrototypePollutionKey(payload: unknown, depth = 0): boolean {
-  if (depth > 8 || payload === null || typeof payload !== 'object') {
+  if (
+    depth > INPUT_BOUNDS.MAX_OBJECT_DEPTH ||
+    payload === null ||
+    typeof payload !== 'object'
+  ) {
     return false;
   }
 
@@ -101,11 +105,24 @@ export function validateBoundedNumber(
   max: number,
   requireInteger = false
 ): ValidationResult<number> {
-  if (raw === null || raw === undefined || typeof raw === 'boolean') {
+  if (
+    raw === null ||
+    raw === undefined ||
+    typeof raw === 'boolean' ||
+    typeof raw === 'object'
+  ) {
     return { ok: false, error: `${fieldLabel} must be a valid number.` };
   }
 
-  const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  let parsed = Number.NaN;
+  if (typeof raw === 'number') {
+    parsed = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed !== '') {
+      parsed = Number(trimmed);
+    }
+  }
 
   if (!Number.isFinite(parsed) || Number.isNaN(parsed)) {
     return { ok: false, error: `${fieldLabel} must be a finite number.` };
@@ -210,7 +227,7 @@ export function validateBatchInput(
   const qtyRes = validateBoundedNumber(
     record.quantity,
     'Batch quantity',
-    1,
+    INPUT_BOUNDS.MIN_TRANSFER_QUANTITY,
     INPUT_BOUNDS.MAX_QUANTITY,
     true
   );
@@ -309,8 +326,12 @@ export function validateConsumptionInput(
     value: {
       facilityId: facilityRes.value,
       medicineId: medicineRes.value,
-      dailyRate: Math.round(rateRes.value * 100) / 100,
-      demandSpikePercent: Math.round(spikeRes.value * 10) / 10,
+      dailyRate:
+        Math.round(rateRes.value * INPUT_BOUNDS.RATE_PRECISION) /
+        INPUT_BOUNDS.RATE_PRECISION,
+      demandSpikePercent:
+        Math.round(spikeRes.value * INPUT_BOUNDS.TENTHS_PRECISION) /
+        INPUT_BOUNDS.TENTHS_PRECISION,
     },
   };
 }
@@ -326,7 +347,10 @@ export function validateTransferQuantity(
   rawQuantity: unknown,
   maxAvailable: number
 ): ValidationResult<number> {
-  if (!Number.isFinite(maxAvailable) || maxAvailable < INPUT_BOUNDS.MIN_TRANSFER_QUANTITY) {
+  if (
+    !Number.isFinite(maxAvailable) ||
+    maxAvailable < INPUT_BOUNDS.MIN_TRANSFER_QUANTITY
+  ) {
     return {
       ok: false,
       error: 'No transferable surplus is currently available for this batch.',

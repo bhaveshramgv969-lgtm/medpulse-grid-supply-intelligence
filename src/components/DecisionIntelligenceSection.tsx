@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { memo, useMemo } from 'react';
 import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import {
   DecisionInsight,
@@ -7,7 +7,7 @@ import {
   TransferStatus,
 } from '../engine/types';
 
-interface DecisionIntelligenceSectionProps {
+export interface DecisionIntelligenceSectionProps {
   insights: readonly DecisionInsight[];
   proposals: readonly RedistributionProposal[];
   onApproveAndExecuteProposal: (proposal: RedistributionProposal) => void;
@@ -19,11 +19,14 @@ interface DecisionIntelligenceSectionProps {
  */
 export const DecisionIntelligenceSection: React.FC<
   DecisionIntelligenceSectionProps
-> = ({ insights, proposals, onApproveAndExecuteProposal }) => {
-  const proposalMap = new Map<string, RedistributionProposal>();
-  for (const p of proposals) {
-    proposalMap.set(p.id, p);
-  }
+> = memo(({ insights, proposals, onApproveAndExecuteProposal }) => {
+  const proposalMap = useMemo(() => {
+    const map = new Map<string, RedistributionProposal>();
+    for (const p of proposals) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [proposals]);
 
   return (
     <section
@@ -76,6 +79,7 @@ export const DecisionIntelligenceSection: React.FC<
             return (
               <article
                 key={insight.id}
+                aria-label={insight.title}
                 className="flex flex-col justify-between rounded-md border border-slate-200 bg-slate-50/60 p-4"
               >
                 <div>
@@ -141,6 +145,7 @@ export const DecisionIntelligenceSection: React.FC<
                       <button
                         type="button"
                         onClick={() => onApproveAndExecuteProposal(linkedProposal)}
+                        aria-label={`Execute FEFO transfer of ${linkedProposal.quantity} units of ${linkedProposal.medicineName} from ${linkedProposal.fromFacilityName} to ${linkedProposal.toFacilityName}`}
                         className="rounded-md bg-sky-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         Execute FEFO Transfer
@@ -154,4 +159,6 @@ export const DecisionIntelligenceSection: React.FC<
       )}
     </section>
   );
-};
+});
+
+DecisionIntelligenceSection.displayName = 'DecisionIntelligenceSection';

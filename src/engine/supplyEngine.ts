@@ -1,4 +1,4 @@
-import { APP_CONFIG } from '../config/constants';
+import { APP_CONFIG, ENGINE_CONSTANTS } from '../config/constants';
 import {
   AuditLogEntry,
   ConsumptionProfile,
@@ -34,6 +34,19 @@ export interface SupplyIndexes {
   readonly approvedInboundByPair: ReadonlyMap<string, number>;
   readonly approvedSet: ReadonlySet<string>;
   readonly executedSet: ReadonlySet<string>;
+}
+
+/**
+ * Rounds a finite numeric value to tenths precision.
+ *
+ * @param value - Input numeric value.
+ * @returns Value rounded to 1 decimal place.
+ */
+function roundToTenths(value: number): number {
+  return (
+    Math.round(value * ENGINE_CONSTANTS.TENTHS_ROUNDING_PRECISION) /
+    ENGINE_CONSTANTS.TENTHS_ROUNDING_PRECISION
+  );
 }
 
 /**
@@ -147,9 +160,15 @@ export function computeEffectiveDailyRate(
   if (!profile) {
     return 0;
   }
-  const spikeFactor = 1 + profile.demandSpikePercent / 100;
+  const spikeFactor = 1 + profile.demandSpikePercent / ENGINE_CONSTANTS.PERCENT_DIVISOR;
   const effective = profile.dailyRate * demandMultiplier * spikeFactor;
-  return Number.isFinite(effective) && effective > 0 ? Math.round(effective * 1000) / 1000 : 0;
+  if (!Number.isFinite(effective) || effective <= 0) {
+    return 0;
+  }
+  return (
+    Math.round(effective * ENGINE_CONSTANTS.RATE_ROUNDING_PRECISION) /
+    ENGINE_CONSTANTS.RATE_ROUNDING_PRECISION
+  );
 }
 
 /**
@@ -181,7 +200,7 @@ export function classifyStockoutSeverity(
 
 /**
  * Computes predictive stockout forecasts and 30-day depletion curves for all facility-medicine pairs.
- * Time complexity: O(F * M * H) where H is fixed 30-day horizon.
+ * Time complexity: O(F * M * H) where H is the fixed forecast horizon.
  *
  * @param state - Current simulation state.
  * @param indexes - Prebuilt O(1) lookup indexes.
@@ -205,11 +224,20 @@ export function computeStockoutForecasts(
       const inboundApprovedUnits = approvedInboundByPair.get(pKey) ?? 0;
 
       const rawDaysOfCover =
-        effectiveDailyRate > 0 ? totalStock / effectiveDailyRate : totalStock > 0 ? 999 : 0;
-      const daysOfCover = Math.round(rawDaysOfCover * 10) / 10;
+        effectiveDailyRate > 0
+          ? totalStock / effectiveDailyRate
+          : totalStock > 0
+          ? ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS
+          : 0;
+      const daysOfCover = Math.min(
+        ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS,
+        roundToTenths(rawDaysOfCover)
+      );
 
       const projectedStockoutDateIso =
-        effectiveDailyRate > 0 && Number.isFinite(rawDaysOfCover) && rawDaysOfCover < 365
+        effectiveDailyRate > 0 &&
+        Number.isFinite(rawDaysOfCover) &&
+        rawDaysOfCover < ENGINE_CONSTANTS.MAX_FORECAST_DATE_HORIZON_DAYS
           ? new Date(asOfMs + rawDaysOfCover * APP_CONFIG.MS_PER_DAY).toISOString()
           : null;
 
@@ -222,7 +250,7 @@ export function computeStockoutForecasts(
 
       const forecastCurve: number[] = [];
       for (let day = 0; day <= APP_CONFIG.FORECAST_HORIZON_DAYS; day += 1) {
-        const remaining = Math.max(0, Math.round((totalStock - effectiveDailyRate * day) * 10) / 10);
+        const remaining = Math.max(0, roundToTenths(totalStock - effectiveDailyRate * day));
         forecastCurve.push(remaining);
       }
 
@@ -261,7 +289,6 @@ export function computeExpiryIntelligence(
   indexes: SupplyIndexes,
   forecastByPair: ReadonlyMap<string, StockoutForecast>
 ): ExpiryAssessment[] {
-  // Precompute whether each medicine has any deficit facility in O(F * M)
   const medicineHasDeficit = new Map<string, boolean>();
   for (const forecast of forecastByPair.values()) {
     if (forecast.daysOfCover < state.policy.targetCoverDays) {
@@ -285,7 +312,7 @@ export function computeExpiryIntelligence(
     const forecast = forecastByPair.get(pairKey(batch.facilityId, batch.medicineId));
     const dailyRate = forecast?.effectiveDailyRate ?? 0;
 
-    // Account for earlier-expiring batches at the same facility consuming local demand first
+    // Account for earlier-expiring peer lots at the same facility consuming local demand first
     const pairBatches = indexes.batchesByPair.get(pairKey(batch.facilityId, batch.medicineId)) ?? [];
     let priorUnitsBeforeThisBatch = 0;
     for (const peer of pairBatches) {
@@ -293,15 +320,21 @@ export function computeExpiryIntelligence(
         continue;
       }
       const peerExpiry = Math.max(0, peer.expiryDays - state.expiryCompressionDays);
-      if (peerExpiry < effectiveExpiryDays || (peerExpiry === effectiveExpiryDays && peer.id < batch.id)) {
+      if (
+        peerExpiry < effectiveExpiryDays ||
+        (peerExpiry === effectiveExpiryDays && peer.id < batch.id)
+      ) {
         priorUnitsBeforeThisBatch += peer.quantity;
       }
     }
 
     const totalDemandBeforeExpiry = dailyRate * effectiveExpiryDays;
     const capacityForThisBatch = Math.max(0, totalDemandBeforeExpiry - priorUnitsBeforeThisBatch);
-    const projectedConsumedBeforeExpiry = Math.min(batch.quantity, Math.round(capacityForThisBatch * 10) / 10);
-    const atRiskUnits = Math.max(0, Math.round((batch.quantity - projectedConsumedBeforeExpiry) * 10) / 10);
+    const projectedConsumedBeforeExpiry = Math.min(
+      batch.quantity,
+      roundToTenths(capacityForThisBatch)
+    );
+    const atRiskUnits = Math.max(0, roundToTenths(batch.quantity - projectedConsumedBeforeExpiry));
     const atRiskValueUsd = Math.round(atRiskUnits * medicine.unitCostUsd);
 
     let recommendedAction = ExpiryAction.MONITOR_NORMAL;
@@ -309,12 +342,8 @@ export function computeExpiryIntelligence(
       recommendedAction = ExpiryAction.QUARANTINE_WRITEOFF;
     } else if (atRiskUnits > 0 && medicineHasDeficit.get(medicine.id)) {
       recommendedAction = ExpiryAction.REDISTRIBUTE_FEFO;
-    } else if (
-      atRiskUnits > 0 ||
-      effectiveExpiryDays <= state.policy.expiryWarningDays
-    ) {
-      recommendedAction =
-        atRiskUnits > 0 ? ExpiryAction.PRIORITIZE_DISPENSING : ExpiryAction.MONITOR_NORMAL;
+    } else if (atRiskUnits > 0) {
+      recommendedAction = ExpiryAction.PRIORITIZE_DISPENSING;
     }
 
     assessments.push({
@@ -350,7 +379,7 @@ export function computeExpiryIntelligence(
  * @param state - Current simulation state.
  * @param indexes - Prebuilt O(1) lookup indexes.
  * @param forecastByPair - Map of current facility-medicine forecasts.
- * @returns Ranked redistribution proposals respecting donor safety stock and transit constraints.
+ * @returns Ranked redistribution proposals respecting donor safety stock, cold-chain, and transit constraints.
  */
 export function generateRedistributionProposals(
   state: SimulationState,
@@ -421,10 +450,8 @@ export function generateRedistributionProposals(
       continue;
     }
 
-    // Sort recipients by lowest days of cover first: O(F log F)
     recipients.sort((a, b) => a.coverBefore - b.coverBefore);
 
-    // Collect eligible donor batches and sort FEFO (earliest expiry first): O(B log B)
     const donorLots: DonorLot[] = [];
     for (const batch of medBatches) {
       const surplus = donorSurplusRemaining.get(batch.facilityId) ?? 0;
@@ -454,7 +481,6 @@ export function generateRedistributionProposals(
       batchRemaining.set(lot.batch.id, lot.batch.quantity);
     }
 
-    // Greedy O(D + R) matching respecting transit time, remaining shelf life, and capacity
     for (const recipient of recipients) {
       let remainingNeed = recipient.neededUnits;
 
@@ -474,6 +500,14 @@ export function generateRedistributionProposals(
 
         const route = indexes.routeByEdge.get(edgeKey(lot.facilityId, recipient.facilityId));
         if (!route) {
+          continue;
+        }
+
+        if (
+          state.policy.enforceColdChainMatch &&
+          medicine.coldChainRequired &&
+          !route.coldChainQualified
+        ) {
           continue;
         }
 
@@ -505,21 +539,25 @@ export function generateRedistributionProposals(
         const donorPrevStock = donorTotalStock.get(lot.facilityId) ?? 0;
         const donorAfterStock = donorPrevStock - transferQty;
         const donorPostCover =
-          donorRate > 0 ? Math.round((donorAfterStock / donorRate) * 10) / 10 : 999;
+          donorRate > 0
+            ? Math.min(ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS, roundToTenths(donorAfterStock / donorRate))
+            : ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS;
 
         const recipientAfterStock = recipient.currentStock + transferQty;
         const recipientCoverAfter =
           recipient.dailyRate > 0
-            ? Math.round((recipientAfterStock / recipient.dailyRate) * 10) / 10
-            : 999;
+            ? Math.min(
+                ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS,
+                roundToTenths(recipientAfterStock / recipient.dailyRate)
+              )
+            : ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS;
 
-        // Estimate waste prevented on near-expiry batch
         const donorPotentialConsume = donorRate * lot.effectiveExpiryDays;
         const donorExcessBefore = Math.max(0, lotQty - donorPotentialConsume);
         const recipientConsumeWindow = recipient.dailyRate * Math.max(0, remainingShelfAfterTransit);
-        const wastePreventedUnits = Math.round(
-          Math.min(transferQty, donorExcessBefore, recipientConsumeWindow) * 10
-        ) / 10;
+        const wastePreventedUnits = roundToTenths(
+          Math.min(transferQty, donorExcessBefore, recipientConsumeWindow)
+        );
 
         proposals.push({
           id: proposalId,
@@ -541,7 +579,6 @@ export function generateRedistributionProposals(
           status,
         });
 
-        // Update tracked capacities
         donorSurplusRemaining.set(lot.facilityId, donorSurplus - transferQty);
         donorTotalStock.set(lot.facilityId, donorAfterStock);
         batchRemaining.set(lot.batch.id, lotQty - transferQty);
@@ -551,7 +588,6 @@ export function generateRedistributionProposals(
     }
   }
 
-  // Prioritize proposals addressing lowest recipient cover first
   proposals.sort((a, b) => a.recipientCoverBeforeDays - b.recipientCoverBeforeDays);
   return proposals;
 }
@@ -591,6 +627,7 @@ export function approveTransferProposal(
 
 /**
  * Idempotently executes a redistribution transfer, preventing duplicate deductions or over-transfer.
+ * Uses indexed lookups and verifies donor safety reserves and remaining batch balance before mutating state.
  *
  * @param state - Current simulation state.
  * @param proposal - Proposal to execute.
@@ -602,26 +639,24 @@ export function executeTransferProposal(
   proposal: RedistributionProposal,
   customQuantity?: number
 ): SimulationState {
-  // Idempotency guard: never execute the same proposal ID twice
   if (state.executedProposalIds.includes(proposal.id)) {
     return state;
   }
 
-  const sourceBatch = state.batches.find((b) => b.id === proposal.batchId);
+  const indexes = buildSupplyIndexes(state);
+  const sourceBatch = indexes.batchById.get(proposal.batchId);
   if (!sourceBatch || sourceBatch.quantity <= 0) {
     return state;
   }
 
   const requestedQty = customQuantity !== undefined ? customQuantity : proposal.quantity;
+  if (!Number.isFinite(requestedQty) || requestedQty <= 0) {
+    return state;
+  }
 
-  // Enforce strict upper bound against actual donor batch quantity and safety reserve
-  const donorBatches = state.batches.filter(
-    (b) => b.facilityId === proposal.fromFacilityId && b.medicineId === proposal.medicineId
-  );
-  const donorTotal = donorBatches.reduce((sum, b) => sum + b.quantity, 0);
-  const donorProfile = state.consumptionProfiles.find(
-    (p) => p.facilityId === proposal.fromFacilityId && p.medicineId === proposal.medicineId
-  );
+  const donorPairKey = pairKey(proposal.fromFacilityId, proposal.medicineId);
+  const donorTotal = indexes.stockByPair.get(donorPairKey) ?? 0;
+  const donorProfile = indexes.profileByPair.get(donorPairKey);
   const donorRate = computeEffectiveDailyRate(donorProfile, state.demandMultiplier);
   const donorSafetyReserve = Math.ceil(donorRate * state.policy.donorSafetyDays);
   const maxSafeSurplus = Math.max(0, donorTotal - donorSafetyReserve);
@@ -646,9 +681,8 @@ export function executeTransferProposal(
     }
   }
 
-  // Create transferred lot at recipient preserving FEFO expiry days minus transit time
   const arrivalExpiryDays = Math.max(
-    1,
+    ENGINE_CONSTANTS.MIN_ARRIVAL_EXPIRY_DAYS,
     Math.round(sourceBatch.expiryDays - proposal.transitDays)
   );
   const transferredBatch: InventoryBatch = {
@@ -683,14 +717,12 @@ export function executeTransferProposal(
  * Accounts for current stock, approved inbound transfers, safety stock, demand velocity, and lead times.
  *
  * @param state - Current simulation state.
- * @param indexes - Prebuilt O(1) lookup indexes.
  * @param forecastByPair - Map of current stockout forecasts.
  * @param approvedInboundByPair - Map of approved inbound transfer units per pair.
  * @returns Sorted array of ProcurementPlan items (most urgent first).
  */
 export function computeProcurementPlans(
   state: SimulationState,
-  indexes: SupplyIndexes,
   forecastByPair: ReadonlyMap<string, StockoutForecast>,
   approvedInboundByPair: ReadonlyMap<string, number>
 ): ProcurementPlan[] {
@@ -706,7 +738,7 @@ export function computeProcurementPlans(
       const netAvailable = currentStock + inboundApprovedUnits;
 
       const effectiveLeadTimeDays = Math.max(
-        1,
+        ENGINE_CONSTANTS.MIN_EFFECTIVE_LEAD_TIME_DAYS,
         medicine.baseLeadTimeDays + state.leadTimeOffsetDays
       );
 
@@ -727,14 +759,17 @@ export function computeProcurementPlans(
       const estimatedCostUsd = recommendedOrderQty * medicine.unitCostUsd;
       const daysUntilReorder =
         effectiveDailyRate > 0
-          ? Math.max(0, Math.round(((netAvailable - reorderPointUnits) / effectiveDailyRate) * 10) / 10)
-          : 999;
+          ? Math.max(0, roundToTenths((netAvailable - reorderPointUnits) / effectiveDailyRate))
+          : ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS;
 
       let urgency = ProcurementUrgency.ADEQUATE;
       if (recommendedOrderQty > 0) {
+        const immediateSafetyThreshold =
+          leadTimeDemand + safetyStockUnits * ENGINE_CONSTANTS.IMMEDIATE_SAFETY_BUFFER_RATIO;
         urgency =
-          netAvailable <= leadTimeDemand + safetyStockUnits * 0.5 ||
-          (forecast?.daysOfCover ?? 999) <= effectiveLeadTimeDays
+          netAvailable <= immediateSafetyThreshold ||
+          (forecast?.daysOfCover ?? ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS) <=
+            effectiveLeadTimeDays
             ? ProcurementUrgency.IMMEDIATE
             : ProcurementUrgency.PLANNED;
       }
@@ -806,7 +841,6 @@ export function generateDecisionInsights(
     procurementByPair.set(plan.key, plan);
   }
 
-  // 1. Critical & warning stockout insights paired with matching redistribution or procurement
   for (const forecast of forecasts) {
     if (
       forecast.severity !== RiskSeverity.CRITICAL &&
@@ -824,11 +858,11 @@ export function generateDecisionInsights(
         title: `${forecast.facilityName}: ${forecast.medicineName} depletion in ${forecast.daysOfCover} days`,
         severity: forecast.severity,
         category: 'REDISTRIBUTION',
-        why: `${forecast.facilityName} currently holds ${forecast.totalStock} units against ${forecast.effectiveDailyRate} units/day demand (${forecast.daysOfCover} days of cover), which falls below the ${matchingPlan?.effectiveLeadTimeDays ?? 6}-day supplier replenishment lead time.`,
+        why: `${forecast.facilityName} currently holds ${forecast.totalStock} units against ${forecast.effectiveDailyRate} units/day demand (${forecast.daysOfCover} days of cover), which falls below the ${matchingPlan?.effectiveLeadTimeDays ?? ENGINE_CONSTANTS.FALLBACK_LEAD_TIME_DAYS}-day supplier replenishment lead time.`,
         affected: `Deficit at ${forecast.facilityName} (${forecast.medicineName}); donor lot ${matchingProposal.batchCode} at ${matchingProposal.fromFacilityName} (${matchingProposal.batchExpiryDays} days remaining shelf life).`,
         tradeoffs: `Transferring ${matchingProposal.quantity} units takes ${matchingProposal.transitDays} day(s) in transit, preserves ${matchingProposal.donorPostTransferCoverDays} days of safety cover at ${matchingProposal.fromFacilityName}, and prevents ${matchingProposal.wastePreventedUnits} unit(s) of expiry waste.`,
         steps: [
-          `Approve & execute FEFO transfer of ${matchingProposal.quantity} units (${matchingProposal.batchCode}) from ${matchingProposal.fromFacilityName} to ${forecast.facilityName}.`,
+          `Approve and execute FEFO transfer of ${matchingProposal.quantity} units (${matchingProposal.batchCode}) from ${matchingProposal.fromFacilityName} to ${forecast.facilityName}.`,
           `Coverage at ${forecast.facilityName} rises from ${matchingProposal.recipientCoverBeforeDays}d to ${matchingProposal.recipientCoverAfterDays}d immediately upon receipt.`,
           matchingPlan && matchingPlan.recommendedOrderQty > 0
             ? `Schedule backup supplier order of ${matchingPlan.recommendedOrderQty} units ($${matchingPlan.estimatedCostUsd.toLocaleString()}) if surge persists.`
@@ -853,7 +887,6 @@ export function generateDecisionInsights(
     }
   }
 
-  // 2. Expiry risk insights not already covered
   for (const assessment of expiryAssessments) {
     if (assessment.atRiskUnits <= 0) {
       continue;
@@ -900,7 +933,6 @@ export function computeSupplyIntelligence(
 ): SupplyIntelligenceSnapshot {
   const indexes = buildSupplyIndexes(state);
 
-  // First-pass forecasts to evaluate deficits and donor surplus
   const initialForecasts = computeStockoutForecasts(state, indexes);
   const initialForecastMap = new Map<string, StockoutForecast>();
   for (const forecast of initialForecasts) {
@@ -909,7 +941,6 @@ export function computeSupplyIntelligence(
 
   const proposals = generateRedistributionProposals(state, indexes, initialForecastMap);
 
-  // Aggregate approved inbound transfer quantities per recipient facility-medicine pair
   const approvedInboundByPair = new Map<string, number>();
   for (const proposal of proposals) {
     if (proposal.status === TransferStatus.APPROVED) {
@@ -930,7 +961,6 @@ export function computeSupplyIntelligence(
   const expiryAssessments = computeExpiryIntelligence(state, indexes, forecastMap);
   const procurementPlans = computeProcurementPlans(
     state,
-    indexes,
     forecastMap,
     approvedInboundByPair
   );
@@ -989,11 +1019,11 @@ export function computeSupplyIntelligence(
     summary: {
       criticalStockoutCount,
       earliestStockoutDays: Number.isFinite(earliestStockoutDays) ? earliestStockoutDays : 0,
-      totalAtRiskExpiryUnits: Math.round(totalAtRiskExpiryUnits * 10) / 10,
+      totalAtRiskExpiryUnits: roundToTenths(totalAtRiskExpiryUnits),
       totalAtRiskExpiryUsd: Math.round(totalAtRiskExpiryUsd),
       pendingProposalCount,
       totalRedistributableUnits,
-      totalWastePreventedUnits: Math.round(totalWastePreventedUnits * 10) / 10,
+      totalWastePreventedUnits: roundToTenths(totalWastePreventedUnits),
       immediateProcurementCount,
       totalProcurementCostUsd: Math.round(totalProcurementCostUsd),
     },

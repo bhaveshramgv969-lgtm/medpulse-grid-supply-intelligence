@@ -18,6 +18,7 @@ import { VerificationModal } from './components/VerificationModal';
 import { WorkspaceControls } from './components/WorkspaceControls';
 import {
   APP_CONFIG,
+  ENGINE_CONSTANTS,
   INPUT_BOUNDS,
   SCENARIO_PRESETS,
   createInitialSimulationState,
@@ -132,7 +133,9 @@ export default function App() {
 
   const handleUpdateConsumptionRate = useCallback(
     (facilityId: string, medicineId: string, nextEffectiveRate: number) => {
-      const baseRate = nextEffectiveRate / Math.max(0.5, simState.demandMultiplier);
+      const baseRate =
+        nextEffectiveRate /
+        Math.max(INPUT_BOUNDS.MIN_DEMAND_MULTIPLIER, simState.demandMultiplier);
       const validation = validateConsumptionInput(
         {
           facilityId,
@@ -293,6 +296,13 @@ export default function App() {
     announce('Simulation reset to baseline multi-facility inventory.');
   }, [announce]);
 
+  const openBatchModal = useCallback(() => setIsBatchModalOpen(true), []);
+  const closeBatchModal = useCallback(() => setIsBatchModalOpen(false), []);
+  const openPolicyModal = useCallback(() => setIsPolicyModalOpen(true), []);
+  const closePolicyModal = useCallback(() => setIsPolicyModalOpen(false), []);
+  const openVerificationModal = useCallback(() => setIsVerificationOpen(true), []);
+  const closeVerificationModal = useCallback(() => setIsVerificationOpen(false), []);
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <a
@@ -302,7 +312,7 @@ export default function App() {
         Skip to main content
       </a>
 
-      <Header onOpenVerification={() => setIsVerificationOpen(true)} />
+      <Header onOpenVerification={openVerificationModal} />
 
       <div role="status" aria-live="polite" className="sr-only">
         {liveAnnouncement}
@@ -359,8 +369,8 @@ export default function App() {
             onSelectScenario={handleSelectScenario}
             onChangeDemandMultiplier={handleChangeDemandMultiplier}
             onChangeLeadTimeOffset={handleChangeLeadTimeOffset}
-            onOpenAddBatch={() => setIsBatchModalOpen(true)}
-            onOpenPolicyRules={() => setIsPolicyModalOpen(true)}
+            onOpenAddBatch={openBatchModal}
+            onOpenPolicyRules={openPolicyModal}
             onResetSimulation={handleResetSimulation}
           />
 
@@ -501,7 +511,9 @@ export default function App() {
                           >
                             <div className="font-semibold text-slate-900">{stock}u</div>
                             <div className={`text-[11px] font-medium ${tone}`}>
-                              {days >= 999 ? '999+' : `${days}d`}
+                              {days >= ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS
+                                ? `${ENGINE_CONSTANTS.INFINITE_COVER_CAP_DAYS}+`
+                                : `${days}d`}
                             </div>
                           </td>
                         );
@@ -572,20 +584,20 @@ export default function App() {
         isOpen={isBatchModalOpen}
         facilities={simState.facilities}
         medicines={simState.medicines}
-        onClose={() => setIsBatchModalOpen(false)}
+        onClose={closeBatchModal}
         onSubmitBatch={handleAddBatch}
       />
 
       <PolicyRulesModal
         isOpen={isPolicyModalOpen}
         currentPolicy={simState.policy}
-        onClose={() => setIsPolicyModalOpen(false)}
+        onClose={closePolicyModal}
         onSavePolicy={handleSavePolicy}
       />
 
       <VerificationModal
         isOpen={isVerificationOpen}
-        onClose={() => setIsVerificationOpen(false)}
+        onClose={closeVerificationModal}
         onAnnounce={announce}
       />
     </div>

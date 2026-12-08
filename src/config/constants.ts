@@ -11,8 +11,8 @@ import {
 } from '../engine/types';
 
 /**
- * Centralized application, risk, bounds, and seed configuration.
- * All domain thresholds and layout geometry are defined here to eliminate magic numbers.
+ * Centralized application, risk, validation bounds, canvas geometry, and seed configuration.
+ * All domain thresholds and numeric constants live here to eliminate magic numbers.
  */
 
 export const APP_CONFIG = {
@@ -23,7 +23,22 @@ export const APP_CONFIG = {
   FORECAST_HORIZON_DAYS: 30,
   MS_PER_DAY: 86_400_000,
   MAX_AUDIT_LOG_ENTRIES: 60,
+  VISIBLE_AUDIT_LOG_ENTRIES: 12,
   MAX_INSIGHTS_DISPLAYED: 6,
+} as const;
+
+export const ENGINE_CONSTANTS = {
+  INFINITE_COVER_CAP_DAYS: 999,
+  MAX_FORECAST_DATE_HORIZON_DAYS: 365,
+  RATE_ROUNDING_PRECISION: 1000,
+  TENTHS_ROUNDING_PRECISION: 10,
+  PERCENT_DIVISOR: 100,
+  IMMEDIATE_SAFETY_BUFFER_RATIO: 0.5,
+  MIN_ARRIVAL_EXPIRY_DAYS: 1,
+  MIN_EFFECTIVE_LEAD_TIME_DAYS: 1,
+  FALLBACK_LEAD_TIME_DAYS: 6,
+  CONSUMPTION_ADJUST_STEP: 0.25,
+  MIN_INLINE_DAILY_RATE: 0.25,
 } as const;
 
 export const RISK_THRESHOLDS = {
@@ -70,20 +85,47 @@ export const INPUT_BOUNDS = {
   MAX_SPIKE_PERCENT: 300,
   MIN_DEMAND_MULTIPLIER: 0.5,
   MAX_DEMAND_MULTIPLIER: 2.5,
+  DEMAND_SLIDER_STEP: 0.05,
   MIN_LEAD_TIME_OFFSET_DAYS: 0,
   MAX_LEAD_TIME_OFFSET_DAYS: 14,
+  LEAD_TIME_SLIDER_STEP: 1,
   MIN_EXPIRY_DAYS: 1,
   MAX_EXPIRY_DAYS: 1_825,
   MAX_FILTER_LENGTH: 80,
   MAX_BATCH_CODE_LENGTH: 40,
+  MAX_OBJECT_DEPTH: 8,
+  RATE_PRECISION: 100,
+  TENTHS_PRECISION: 10,
+} as const;
+
+export const CHART_CONFIG = {
+  SPARKLINE_WIDTH: 96,
+  SPARKLINE_HEIGHT: 28,
+  SPARKLINE_PADDING_Y: 2,
+  SPARKLINE_STROKE_WIDTH: 1.75,
+} as const;
+
+export const BENCHMARK_CONFIG = {
+  STRESS_FACILITY_COUNT: 30,
+  STRESS_MEDICINE_COUNT: 10,
+  UNIT_TEST_FACILITY_COUNT: 50,
+  UNIT_TEST_MEDICINE_COUNT: 10,
+  MAX_ACCEPTABLE_RUNTIME_MS: 250,
 } as const;
 
 export const CANVAS_CONFIG = {
   LOGICAL_WIDTH: 720,
   LOGICAL_HEIGHT: 340,
+  GRID_SPACING: 40,
   NODE_RADIUS: 28,
+  NODE_HIT_PADDING: 10,
+  SELECTED_RING_OFFSET: 7,
   RING_WIDTH: 4,
-  PULSE_SPEED_RAD_PER_SEC: 1.8,
+  CORRIDOR_LANE_OFFSET: 8,
+  PARTICLE_RADIUS: 4.5,
+  LABEL_OFFSET_Y: 16,
+  SUBLABEL_OFFSET_Y: 31,
+  EDGE_LABEL_OFFSET: 14,
   PARTICLE_CYCLE_MS: 2600,
   COLORS: {
     BACKGROUND: '#F8FAFC',
@@ -166,12 +208,12 @@ export const SEED_MEDICINES: readonly Medicine[] = [
 ];
 
 export const SEED_TRANSIT_ROUTES: readonly TransitRoute[] = [
-  { fromFacilityId: 'FAC-A', toFacilityId: 'FAC-B', transitDays: 1, maxShipmentUnits: 120 },
-  { fromFacilityId: 'FAC-B', toFacilityId: 'FAC-A', transitDays: 1, maxShipmentUnits: 120 },
-  { fromFacilityId: 'FAC-A', toFacilityId: 'FAC-C', transitDays: 1.5, maxShipmentUnits: 100 },
-  { fromFacilityId: 'FAC-C', toFacilityId: 'FAC-A', transitDays: 1.5, maxShipmentUnits: 100 },
-  { fromFacilityId: 'FAC-B', toFacilityId: 'FAC-C', transitDays: 1, maxShipmentUnits: 120 },
-  { fromFacilityId: 'FAC-C', toFacilityId: 'FAC-B', transitDays: 1, maxShipmentUnits: 120 },
+  { fromFacilityId: 'FAC-A', toFacilityId: 'FAC-B', transitDays: 1, maxShipmentUnits: 120, coldChainQualified: true },
+  { fromFacilityId: 'FAC-B', toFacilityId: 'FAC-A', transitDays: 1, maxShipmentUnits: 120, coldChainQualified: true },
+  { fromFacilityId: 'FAC-A', toFacilityId: 'FAC-C', transitDays: 1.5, maxShipmentUnits: 100, coldChainQualified: true },
+  { fromFacilityId: 'FAC-C', toFacilityId: 'FAC-A', transitDays: 1.5, maxShipmentUnits: 100, coldChainQualified: true },
+  { fromFacilityId: 'FAC-B', toFacilityId: 'FAC-C', transitDays: 1, maxShipmentUnits: 120, coldChainQualified: true },
+  { fromFacilityId: 'FAC-C', toFacilityId: 'FAC-B', transitDays: 1, maxShipmentUnits: 120, coldChainQualified: true },
 ];
 
 /**
@@ -281,7 +323,7 @@ export const SEED_INVENTORY_BATCHES: readonly InventoryBatch[] = [
 
 /**
  * Baseline daily consumption profiles.
- * Note Facility A Medicine X: 5 units / 1.25 units per day = 4.0 days of cover (~4 days).
+ * Facility A Medicine X: 5 units / 1.25 units per day = 4.0 days of cover (~4 days).
  */
 export const SEED_CONSUMPTION_PROFILES: readonly ConsumptionProfile[] = [
   { facilityId: 'FAC-A', medicineId: 'MED-X', dailyRate: 1.25, demandSpikePercent: 0 },
@@ -330,6 +372,11 @@ export const SCENARIO_PRESETS: Record<ScenarioId, ScenarioPreset> = {
   },
 };
 
+/**
+ * Creates a fresh deep-cloned initial SimulationState with baseline facility and batch seeds.
+ *
+ * @returns Initialized SimulationState snapshot.
+ */
 export function createInitialSimulationState(): SimulationState {
   return {
     facilities: SEED_FACILITIES,

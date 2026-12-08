@@ -59,6 +59,7 @@ export interface TransitRoute {
   readonly toFacilityId: string;
   readonly transitDays: number;
   readonly maxShipmentUnits: number;
+  readonly coldChainQualified: boolean;
 }
 
 export interface InventoryBatch {
